@@ -51,6 +51,7 @@ Usage: ./x86-64-CLUSTER-MAX.sh [options]
 
 Options:
   -n, --nodes <list>   Comma-separated list of specific nodes to query (e.g. node1,node2)
+                       DNS resolution of node names is necessary
   -m, --model <name>   Custom name for the generated CPU profile (e.g. x86-64-CUSTOM)
                        (Mandatory if -n/--nodes is specified)
   -h, --help           Show this help message
