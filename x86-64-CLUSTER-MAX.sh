@@ -5,6 +5,7 @@ set -euo pipefail
 TARGET_MODEL="x86-64-CLUSTER-MAX"
 CUSTOM_CPU_DIR="/etc/pve/virtual-guest"
 CUSTOM_CPU_FILE="${CUSTOM_CPU_DIR}/cpu-models.conf"
+# Added intel-pt to the KVM hardware blocklist
 BLOCKLIST=("acpi" "tm" "tm2" "pbe" "dtes64" "monitor" "ds-cpl" "smx" "est" "xtpr" "vnmi" "pdcm" "ht" "dts" "ds" "vme" "intel-pt")
 
 # Help function
@@ -150,8 +151,12 @@ declare -A COMMON_FLAGS
 for NODE in $NODES_TO_CHECK; do
     echo -n "Checking node: $NODE... "
     
+    # 1. Grab flags
+    # 2. Specifically map kernel's sse4_1/2 to QEMU's sse4.1/2
+    # 3. Catch all other underscores and convert to QEMU's dashes
     NODE_FLAGS=$(ssh -o ConnectTimeout=5 -o StrictHostKeyChecking=no "$NODE" "grep -m1 '^flags' /proc/cpuinfo" 2>/dev/null | \
                  sed 's/.*: //' | \
+                 sed 's/sse4_1/sse4.1/g; s/sse4_2/sse4.2/g' | \
                  tr '_' '-' ) || true
                  
     if [ -z "$NODE_FLAGS" ]; then
