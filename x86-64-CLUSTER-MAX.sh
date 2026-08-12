@@ -5,7 +5,6 @@ set -euo pipefail
 TARGET_MODEL="x86-64-CLUSTER-MAX"
 CUSTOM_CPU_DIR="/etc/pve/virtual-guest"
 CUSTOM_CPU_FILE="${CUSTOM_CPU_DIR}/cpu-models.conf"
-# Added intel-pt to the KVM hardware blocklist
 BLOCKLIST=("acpi" "tm" "tm2" "pbe" "dtes64" "monitor" "ds-cpl" "smx" "est" "xtpr" "vnmi" "pdcm" "ht" "dts" "ds" "vme" "intel-pt")
 
 # Help function
@@ -20,10 +19,27 @@ usage() {
     echo "                       (Mandatory if -n/--nodes is specified)"
     echo "  -h, --help           Show this help message"
     echo ""
-    echo "If no options are specified, the script automatically queries all active cluster nodes"
-    echo "and defaults the model name to 'x86-64-CLUSTER-MAX'."
+    echo "If no options are specified, the script launches an interactive text menu to select nodes"
+    echo "and CPU model name. Use -n/--nodes and -m/--model for non-interactive operation."
     exit 0
 }
+
+# Helper function to trim whitespace safely without xargs
+trim() {
+    local var="$*"
+    var="${var#"${var%%[![:space:]]*}"}"
+    var="${var%"${var##*[![:space:]]}"}"
+    printf '%s' "$var"
+}
+
+# 1. Early Dependency Check
+DEPENDENCIES=("jq" "pvesh" "awk" "ssh" "qemu-system-x86_64")
+for cmd in "${DEPENDENCIES[@]}"; do
+    if ! command -v "$cmd" &> /dev/null; then
+        echo "❌ CRITICAL: Required command '$cmd' is not installed."
+        exit 1
+    fi
+done
 
 # Option parsing
 NODES_INPUT=""
@@ -35,7 +51,7 @@ while [[ $# -gt 0 ]]; do
             usage
             ;;
         -n|--nodes)
-            if [ -z "${2+x}" ] || [[ "$2" =~ ^- ]]; then
+            if [ -z "${2+x}" ] || [[ "$2" =~ ^- ]] || [ -z "$2" ]; then
                 echo "❌ ERROR: --nodes requires a non-empty argument."
                 exit 1
             fi
@@ -43,7 +59,7 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         -m|--model)
-            if [ -z "${2+x}" ] || [[ "$2" =~ ^- ]]; then
+            if [ -z "${2+x}" ] || [[ "$2" =~ ^- ]] || [ -z "$2" ]; then
                 echo "❌ ERROR: --model requires a non-empty argument."
                 exit 1
             fi
@@ -57,6 +73,72 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+# Fetch cluster nodes once into a Bash array
+mapfile -t ALL_CLUSTER_NODES < <(pvesh get /nodes --output-format json | jq -r '.[].node')
+
+if [ ${#ALL_CLUSTER_NODES[@]} -eq 0 ]; then
+    echo "❌ CRITICAL: Could not fetch cluster nodes or no nodes found."
+    exit 1
+fi
+
+# Interactive GUI mode when no switches are provided
+if [ -z "$NODES_INPUT" ] && [ -z "$MODEL_INPUT" ]; then
+    echo "=== Interactive Mode ==="
+    echo ""
+    echo "Cluster nodes found:"
+    for i in "${!ALL_CLUSTER_NODES[@]}"; do
+        echo "  $((i+1))) ${ALL_CLUSTER_NODES[i]}"
+    done
+    echo ""
+
+    read -rp "Enter nodes to use [comma-separated names or numbers, blank for ALL]: " nodes_input_interactive
+    nodes_input_interactive=$(trim "$nodes_input_interactive")
+
+    if [ -z "$nodes_input_interactive" ]; then
+        NODES_INPUT=""
+        DEFAULT_MODEL="x86-64-CLUSTER-MAX"
+    else
+        resolved_nodes=()
+        IFS=',' read -ra parts <<< "$nodes_input_interactive"
+        for part in "${parts[@]}"; do
+            part=$(trim "$part")
+            [ -z "$part" ] && continue
+            if [[ "$part" =~ ^[0-9]+$ ]]; then
+                idx=$((part-1))
+                if [ "$idx" -ge 0 ] && [ "$idx" -lt "${#ALL_CLUSTER_NODES[@]}" ]; then
+                    resolved_nodes+=("${ALL_CLUSTER_NODES[idx]}")
+                else
+                    echo "❌ ERROR: Node index '$part' is out of range (1-${#ALL_CLUSTER_NODES[@]})."
+                    exit 1
+                fi
+            else
+                resolved_nodes+=("$part")
+            fi
+        done
+        NODES_INPUT=$(IFS=,; echo "${resolved_nodes[*]}")
+        DEFAULT_MODEL=""
+    fi
+
+    if [ -n "$NODES_INPUT" ]; then
+        read -rp "Enter custom CPU model name for selected nodes [required]: " model_input_interactive
+        model_input_interactive=$(trim "$model_input_interactive")
+        if [ -z "$model_input_interactive" ]; then
+            echo "❌ ERROR: Model name is mandatory when specific nodes are selected."
+            exit 1
+        fi
+        MODEL_INPUT="$model_input_interactive"
+    else
+        read -rp "Enter CPU model name [default: x86-64-CLUSTER-MAX]: " model_input_interactive
+        model_input_interactive=$(trim "$model_input_interactive")
+        if [ -z "$model_input_interactive" ]; then
+            MODEL_INPUT="$DEFAULT_MODEL"
+        else
+            MODEL_INPUT="$model_input_interactive"
+        fi
+    fi
+    echo ""
+fi
 
 # Validation: if -n is specified, then -m is mandatory
 if [ -n "$NODES_INPUT" ] && [ -z "$MODEL_INPUT" ]; then
@@ -77,17 +159,6 @@ if [[ ! "$TARGET_MODEL" =~ ^[a-zA-Z0-9_-]+$ ]]; then
     exit 1
 fi
 
-echo "=== Checking Dependencies ==="
-DEPENDENCIES=("jq" "pvesh" "awk" "ssh" "qemu-system-x86_64")
-for cmd in "${DEPENDENCIES[@]}"; do
-    if ! command -v "$cmd" &> /dev/null; then
-        echo "❌ CRITICAL: Required command '$cmd' is not installed."
-        exit 1
-    fi
-done
-echo "✓ All dependencies met."
-echo ""
-
 echo "=== Fetching QEMU Recognized Flags ==="
 declare -A QEMU_ALLOWED_FLAGS
 
@@ -105,15 +176,8 @@ echo "✓ Loaded ${#QEMU_ALLOWED_FLAGS[@]} QEMU-supported flags."
 echo ""
 
 echo "=== Querying Proxmox Cluster Nodes ==="
-ALL_CLUSTER_NODES=$(pvesh get /nodes --output-format json | jq -r '.[].node')
-
-if [ -z "$ALL_CLUSTER_NODES" ]; then
-    echo "❌ CRITICAL: No cluster nodes found or pvesh failed."
-    exit 1
-fi
-
 declare -A VALID_NODES
-for node in $ALL_CLUSTER_NODES; do
+for node in "${ALL_CLUSTER_NODES[@]}"; do
     VALID_NODES["$node"]=1
 done
 
@@ -124,7 +188,7 @@ if [ -n "$NODES_INPUT" ]; then
     IS_EXPLICIT_SELECTION=true
     IFS=',' read -ra ADDR <<< "$NODES_INPUT"
     for node in "${ADDR[@]}"; do
-        node=$(echo "$node" | tr -d '[:space:]')
+        node=$(trim "$node")
         if [ -z "$node" ]; then
             continue
         fi
@@ -135,29 +199,34 @@ if [ -n "$NODES_INPUT" ]; then
         NODES_TO_CHECK="$NODES_TO_CHECK $node"
     done
 else
-    NODES_TO_CHECK="$ALL_CLUSTER_NODES"
+    NODES_TO_CHECK="${ALL_CLUSTER_NODES[*]}"
 fi
 
-NODES_TO_CHECK=$(echo "$NODES_TO_CHECK" | sed 's/^[ \t]*//;s/[ \t]*$//')
+NODES_TO_CHECK=$(trim "$NODES_TO_CHECK")
 
 if [ -z "$NODES_TO_CHECK" ]; then
     echo "❌ CRITICAL: No nodes specified or resolved."
     exit 1
 fi
 
+CURRENT_HOSTNAME=$(hostname -s)
 INITIAL_NODE=true
 declare -A COMMON_FLAGS
 
 for NODE in $NODES_TO_CHECK; do
     echo -n "Checking node: $NODE... "
     
-    # 1. Grab flags
-    # 2. Specifically map kernel's sse4_1/2 to QEMU's sse4.1/2
-    # 3. Catch all other underscores and convert to QEMU's dashes
-    NODE_FLAGS=$(ssh -o ConnectTimeout=5 -o StrictHostKeyChecking=no "$NODE" "grep -m1 '^flags' /proc/cpuinfo" 2>/dev/null | \
+    # Check if querying self or remote host
+    if [ "$NODE" == "$CURRENT_HOSTNAME" ] || [ "$NODE" == "localhost" ]; then
+        RAW_FLAGS=$(grep -m1 '^flags' /proc/cpuinfo 2>/dev/null || true)
+    else
+        RAW_FLAGS=$(ssh -o ConnectTimeout=5 -o BatchMode=yes -o StrictHostKeyChecking=no "$NODE" "grep -m1 '^flags' /proc/cpuinfo" 2>/dev/null || true)
+    fi
+
+    NODE_FLAGS=$(echo "$RAW_FLAGS" | \
                  sed 's/.*: //' | \
-                 sed 's/sse4_1/sse4.1/g; s/sse4_2/sse4.2/g' | \
-                 tr '_' '-' ) || true
+                 sed 's/sse4_1/sse4.1/g; s/sse4_2/sse4.2/g; s/tsc_deadline_timer/tsc-deadline/g' | \
+                 tr '_' '-' )
                  
     if [ -z "$NODE_FLAGS" ]; then
         if [ "$IS_EXPLICIT_SELECTION" = true ]; then
@@ -198,7 +267,7 @@ echo "=== Building Absolute Maximum QEMU Profile ==="
 CONFIG_FLAGS=""
 ADDED_COUNT=0
 
-MAPFILE_SORTED=($(for key in "${!COMMON_FLAGS[@]}"; do echo "$key"; done | sort))
+mapfile -t MAPFILE_SORTED < <(for key in "${!COMMON_FLAGS[@]}"; do echo "$key"; done | sort)
 
 for FLAG in "${MAPFILE_SORTED[@]}"; do
     # 1. Check if QEMU supports it
@@ -241,32 +310,25 @@ touch "$CUSTOM_CPU_FILE"
 cp "$CUSTOM_CPU_FILE" "${CUSTOM_CPU_FILE}.bak"
 echo "✓ Pre-modification backup created at: ${CUSTOM_CPU_FILE}.bak"
 
-if grep -q "^cpu-model: ${TARGET_MODEL}$" "$CUSTOM_CPU_FILE"; then
+if grep -q "^cpu-model:[[:space:]]*${TARGET_MODEL}[[:space:]]*$" "$CUSTOM_CPU_FILE"; then
     echo "Profile ${TARGET_MODEL} already exists in config. Updating entry..."
     
     TMP_FILE=$(mktemp)
     awk -v target="cpu-model: ${TARGET_MODEL}" '
         $0 == target { skip=1; next }
-        skip && /^[ \t]/ { next }
-        skip && /^[^ \t]/ { skip=0 }
-        !skip { print }
+        skip {
+            if (/^[ \t]/ || /^$/) next
+            skip=0
+        }
+        { print }
     ' "$CUSTOM_CPU_FILE" > "$TMP_FILE"
     
-    # Clean up excess empty lines to keep the file neat
     awk 'NF > 0 {blank=0} NF == 0 {blank++} blank < 2' "$TMP_FILE" > "$CUSTOM_CPU_FILE"
     rm "$TMP_FILE"
 fi
 
 echo "✓ Appending configuration to: ${CUSTOM_CPU_FILE}"
-# Append the new profile with strict Proxmox GUI formatting
-# \n ensures the mandatory blank line separation
-# \t ensures exact tab indentation instead of spaces
-{
-    echo -e "\ncpu-model: ${TARGET_MODEL}"
-    echo -e "\thv-vendor-id QEMU"
-    echo -e "\treported-model qemu64"
-    echo -e "\tflags ${CONFIG_FLAGS}"
-} >> "$CUSTOM_CPU_FILE"
+printf "\ncpu-model: %s\n\thv-vendor-id QEMU\n\treported-model qemu64\n\tflags %s\n" "$TARGET_MODEL" "$CONFIG_FLAGS" >> "$CUSTOM_CPU_FILE"
 
 echo "✓ Successfully created custom profile: ${TARGET_MODEL}"
 echo "This model will sync cluster-wide immediately via pmxcfs."
