@@ -14,11 +14,12 @@ Instead of relying on rigid baselines, this script acts as a dynamic calculator 
 
 ## Features
 
+* **Interactive Terminal Menu:** When launched without arguments, provides an interactive menu listing discovered nodes, allowing selection by index or name, and prompting for custom model names.
 * **Dynamic Node Discovery:** Uses the Proxmox API (`pvesh` and `jq`) to deterministically find all online cluster nodes.
 * **Targeted Node Filtering:** Allows targeting specific subsets of nodes (e.g., Intel-only nodes) to maximize instruction sets for specific VM pools.
 * **Mathematical Intersection:** Pulls `/proc/cpuinfo` from every host and mathematically intersects the lists down to the lowest common denominator.
 * **Native QEMU Allowlist:** Dynamically queries your local `qemu-system-x86_64` binary for supported CPUID flags to ensure it never passes unrecognized instructions to the emulator.
-* **KVM Hardware Blocklist:** Automatically filters out raw hardware and power-management flags (such as `acpi` and `est`) using a built-in blocklist to prevent KVM virtualization crashes.
+* **KVM Hardware Blocklist:** Automatically filters out raw hardware and power-management flags (such as `acpi`, `est`, and `intel-pt`) using a built-in blocklist to prevent KVM virtualization crashes.
 * **Zero-Touch Sync:** Writes directly to the Proxmox Cluster Filesystem (`pmxcfs`), immediately propagating the custom CPU profile to all nodes in the cluster.
 
 ---
@@ -51,29 +52,28 @@ Usage: ./x86-64-CLUSTER-MAX.sh [options]
 
 Options:
   -n, --nodes <list>   Comma-separated list of specific nodes to query (e.g. node1,node2)
-                       DNS resolution of node names is necessary
   -m, --model <name>   Custom name for the generated CPU profile (e.g. x86-64-CUSTOM)
                        (Mandatory if -n/--nodes is specified)
   -h, --help           Show this help message
 
-If no options are specified, the script automatically queries all active cluster nodes
-and defaults the model name to 'x86-64-CLUSTER-MAX'.
+If no options are specified, the script launches an interactive text menu to select nodes
+and CPU model name. Use -n/--nodes and -m/--model for non-interactive operation.
 ```
 
 ### 2. Run the Script
 
 Execute the script on **any single node** in your cluster. (You do not need to run this on every node; the Proxmox cluster filesystem will automatically sync the output).
 
-#### Option A: Intersect All Nodes (Default)
-Query all active nodes in the cluster and generate a CPU profile named `x86-64-CLUSTER-MAX`:
+#### Option A: Interactive Mode (Default)
+Executing the script without options launches the interactive menu to select nodes and customize the profile name:
 
 ```bash
 chmod +x x86-64-CLUSTER-MAX.sh
 ./x86-64-CLUSTER-MAX.sh
 ```
 
-#### Option B: Intersect Specific Nodes
-Query only a subset of cluster nodes (e.g., `proxmox1` and `proxmox2`) and generate a custom-named profile (e.g., `x86-64-INTEL-ONLY`):
+#### Option B: Non-Interactive Mode (CLI Flags)
+Query specific nodes directly via command-line arguments (e.g., `proxmox1` and `proxmox2`) and generate a custom-named profile (e.g., `x86-64-INTEL-ONLY`):
 
 ```bash
 ./x86-64-CLUSTER-MAX.sh --nodes proxmox1,proxmox2 --model x86-64-INTEL-ONLY
@@ -86,9 +86,6 @@ Query only a subset of cluster nodes (e.g., `proxmox1` and `proxmox2`) and gener
 
 ```text
 root@proxmox3:~# ./x86-64-CLUSTER-MAX.sh
-=== Checking Dependencies ===
-✓ All dependencies met.
-
 === Fetching QEMU Recognized Flags ===
 ✓ Loaded 407 QEMU-supported flags.
 
@@ -103,6 +100,7 @@ Checking node: proxmox1... Found 82 raw flags.
 ✓ Added 45 safe CPU flags to the new profile.
 
 === Writing Custom Cluster Profile ===
+✓ Pre-modification backup created at: /etc/pve/virtual-guest/cpu-models.conf.bak
 ✓ Successfully created custom profile: x86-64-CLUSTER-MAX
 root@proxmox3:~#
 ```
@@ -129,7 +127,7 @@ Once the script successfully runs, the new CPU profile will be available in the 
 
 1. **Dependency Check:** Verifies `jq`, `pvesh`, `awk`, `ssh`, and `qemu-system-x86_64` are present.
 2. **QEMU Query:** Runs `qemu-system-x86_64 -cpu help` to build a dynamic array of hypervisor-supported instructions.
-3. **Node Query & Validation:** Validates selected/discovered hosts against the cluster list, loops through them via internal SSH, and reads `grep -m1 '^flags' /proc/cpuinfo`.
+3. **Node Query & Validation:** Validates selected/discovered hosts against the cluster list, loops through them (checking local host directly or remote via SSH), and reads `/proc/cpuinfo`.
 4. **Intersection:** Compares all arrays and deletes any flags that do not exist on 100% of the target nodes.
 5. **Filtering:** Passes the surviving flags through the QEMU allowlist and the built-in KVM hardware blocklist.
 6. **Configuration:** Appends the highly optimized `+flag;+flag` syntax to `/etc/pve/virtual-guest/cpu-models.conf`, using `qemu64` as the emulation base model.
@@ -148,4 +146,3 @@ This script forcefully overrides native Proxmox virtualization guardrails. While
 ## Author
 
 * **William Scholes** - [william-scholes](https://github.com/william-scholes)
-
