@@ -42,6 +42,7 @@ usage() {
     echo ""
     echo "Options:"
     echo "  -n, --nodes <list>   Comma-separated list of specific nodes to query (e.g. node1,node2)"
+    echo "                       (DNS resolution of node names is necessary)"
     echo "  -m, --model <name>   Custom name for the generated CPU profile (e.g. x86-64-CUSTOM)"
     echo "                       (Mandatory if -n/--nodes is specified)"
     echo "  -d, --dry-run        Dry-run mode: calculate and preview flags without modifying config"
