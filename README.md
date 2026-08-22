@@ -54,6 +54,8 @@ Options:
                        DNS resolution of node names is necessary
   -m, --model <name>   Custom name for the generated CPU profile (e.g. x86-64-CUSTOM)
                        (Mandatory if -n/--nodes is specified)
+  -d, --dry-run        Dry-run mode: calculate and preview flags without modifying config
+  -H, --hypervisor     Allow the hypervisor CPU flag if present (blocked by default)
   -h, --help           Show this help message
 
 If no options are specified, the script automatically queries all active cluster nodes
@@ -127,10 +129,10 @@ Once the script successfully runs, the new CPU profile will be available in the 
 
 ## How It Works Under the Hood
 
-1. **Dependency Check:** Verifies `jq`, `pvesh`, `awk`, `ssh`, and `qemu-system-x86_64` are present.
+1. **Dependency Check:** Verifies `jq`, `pvesh`, `awk`, `ssh`, `qemu-system-x86_64`, `comm`, and `sort` are present.
 2. **QEMU Query:** Runs `qemu-system-x86_64 -cpu help` to build a dynamic array of hypervisor-supported instructions.
-3. **Node Query & Validation:** Validates selected/discovered hosts against the cluster list, loops through them via internal SSH, and reads `grep -m1 '^flags' /proc/cpuinfo`.
-4. **Intersection:** Compares all arrays and deletes any flags that do not exist on 100% of the target nodes.
+3. **Node Query & Validation:** Validates selected/discovered hosts against the cluster list, loops through them via internal SSH (or direct local read), and reads `grep -m1 '^flags' /proc/cpuinfo`.
+4. **Intersection:** Mathematically intersects the CPU instruction sets down to the lowest common denominator using POSIX `comm -12`.
 5. **Filtering:** Passes the surviving flags through the QEMU allowlist and the built-in KVM hardware blocklist.
 6. **Configuration:** Appends the highly optimized `+flag;+flag` syntax to `/etc/pve/virtual-guest/cpu-models.conf`, using `qemu64` as the emulation base model.
 
